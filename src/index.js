@@ -1,0 +1,122 @@
+import QRCode from 'qrcode';
+import { authenticate } from './auth.js';
+import { database, getCode, checkCode } from './db.js';
+import { ORIGIN, parseAlias, slugFor, destinationFor, publicLink, probeDestination } from './health.js';
+import { ADMIN_HTML, ADMIN_CSS, ADMIN_JS, PUBLIC_HTML, PUBLIC_CSS } from './admin.js';
+
+const headers = {
+  'Cache-Control': 'no-store', 'X-Content-Type-Options':'nosniff', 'X-Robots-Tag':'noindex, nofollow',
+  'Referrer-Policy':'no-referrer', 'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+};
+function response(body, status=200, type='text/plain; charset=utf-8', extra={}) {
+  return new Response(body, { status, headers:{ ...headers, 'Content-Type':type, ...extra } });
+}
+function json(value,status=200) { return response(JSON.stringify(value),status,'application/json; charset=utf-8'); }
+function error(message,status) { return json({error:message},status); }
+function serialize(record) { return { ...record, enabled:Boolean(record.enabled), qr_url:publicLink(record.slug) }; }
+async function readBody(request) {
+  if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) return null;
+  try {
+    const raw = await request.text();
+    if (raw.length > 8192) return null;
+    const value = JSON.parse(raw);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch { return null; }
+}
+
+export function createApp({ auth=authenticate, probe=probeDestination }={}) {
+  return {
+    async fetch(request, env, ctx) {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      const method = request.method;
+      try {
+        if (path === '/admin' || path.startsWith('/admin/')) {
+          const identity = await auth(request, env);
+          if (identity.status) return error(identity.error, identity.status);
+          if (!['GET','HEAD'].includes(method) && request.headers.get('Origin') !== url.origin) return error('Request origin not allowed.',403);
+          if (method === 'GET' && ['/admin','/admin/','/admin/create'].includes(path)) return response(ADMIN_HTML,200,'text/html; charset=utf-8');
+          if (method === 'GET' && path === '/admin/style.css') return response(ADMIN_CSS,200,'text/css; charset=utf-8');
+          if (method === 'GET' && path === '/admin/app.js') return response(ADMIN_JS,200,'text/javascript; charset=utf-8');
+          if (method === 'GET' && path === '/admin/api/me') return json({email:identity.email});
+          if (!path.startsWith('/admin/api/')) return error('Not found.',404);
+          const db = await database(env);
+          if (path === '/admin/api/codes') {
+            if (method === 'GET') {
+              const {results} = await db.prepare('SELECT * FROM codes ORDER BY created_at DESC, slug').all();
+              return json(results.map(serialize));
+            }
+            if (method === 'POST') {
+              const input = await readBody(request);
+              if (!input) return error('Expected a JSON object.',400);
+              const slug = slugFor(input.slug), destination = destinationFor(input.destination);
+              if (!slug) return error('Use 1–64 letters, numbers, hyphens or underscores.',400);
+              if (!destination) return error('Enter a public HTTP(S) destination without credentials or a custom port.',400);
+              const now = new Date().toISOString();
+              const insert = await db.prepare('INSERT INTO codes(slug,destination,created_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(slug) DO NOTHING').bind(slug,destination,now,now).run();
+              if (!insert.meta.changes) return error('This permanent identifier already exists.',409);
+              return json(serialize(await getCode(db,slug)),201);
+            }
+            return error('Method not allowed.',405);
+          }
+          const match = /^\/admin\/api\/codes\/([a-z0-9_-]{1,64})(?:\/(check|qr\.svg|qr\.png))?$/.exec(path);
+          if (!match) return error('Not found.',404);
+          const [,slug,action] = match;
+          const record = await getCode(db,slug);
+          if (!record) return error('Code not found.',404);
+          if (action === 'check' && method === 'POST') return json(serialize(await checkCode(db,record,probe)));
+          if (['qr.svg','qr.png'].includes(action) && method === 'GET') {
+            const opts = { errorCorrectionLevel:'M', margin:4, width:1200, color:{dark:'#000000',light:'#ffffff'} };
+            const png = action === 'qr.png';
+            const data = png ? await QRCode.toBuffer(publicLink(slug), { ...opts, type:'png' }) : await QRCode.toString(publicLink(slug), { ...opts, type:'svg' });
+            const disposition = url.searchParams.has('download') ? { 'Content-Disposition':`attachment; filename="${slug}.${png?'png':'svg'}"` } : {};
+            return response(png ? new Uint8Array(data) : data,200,png?'image/png':'image/svg+xml',disposition);
+          }
+          if (!action && method === 'PATCH') {
+            const input = await readBody(request);
+            if (!input || 'slug' in input) return error('The permanent identifier cannot change.',400);
+            const destination = 'destination' in input ? destinationFor(input.destination) : record.destination;
+            if (!destination || ('enabled' in input && typeof input.enabled !== 'boolean')) return error('Invalid destination or status.',400);
+            const enabled = 'enabled' in input ? Number(input.enabled) : record.enabled;
+            const changed = destination !== record.destination;
+            const now = new Date().toISOString();
+            const update = await db.prepare('UPDATE codes SET destination=?, enabled=?, updated_at=?, last_checked_at=?, health_status=?, http_status=?, health_detail=? WHERE slug=? AND updated_at=?')
+              .bind(destination,enabled,now,changed?null:record.last_checked_at,changed?null:record.health_status,changed?null:record.http_status,changed?null:record.health_detail,slug,record.updated_at).run();
+            if (!update.meta.changes) return error('Code changed in another session. Refresh and try again.',409);
+            return json(serialize(await getCode(db,slug)));
+          }
+          return error('Method not allowed.',405);
+        }
+        if (path === '/site.css' && method === 'GET') return response(PUBLIC_CSS,200,'text/css; charset=utf-8');
+        if (path !== '/') return response('Not found.',404);
+        if (!['GET','HEAD'].includes(method)) return response('Method not allowed.',405);
+        if (!url.search) return response(method==='HEAD'?null:PUBLIC_HTML,200,'text/html; charset=utf-8');
+        const slug = parseAlias(url);
+        if (!slug) return response('QR link not found.',404);
+        const db = await database(env);
+        const record = await getCode(db,slug);
+        // Disabled and unknown identifiers intentionally return the same generic result.
+        if (!record?.enabled) return response('QR link not found.',404);
+        if (method === 'GET') {
+          const update = db.prepare('UPDATE codes SET scans=scans+1, last_scan_at=? WHERE slug=?').bind(new Date().toISOString(),slug).run().catch(() => {});
+          ctx.waitUntil(update);
+        }
+        return response(null,302,'text/plain; charset=utf-8',{Location:record.destination});
+      } catch (err) {
+        console.error('QR service: request failed', String(err?.message || err).slice(0,150));
+        return path.startsWith('/admin') ? error('Service temporarily unavailable.',503) : response('Service temporarily unavailable.',503);
+      }
+    },
+    async scheduled(_event, env, ctx) {
+      ctx.waitUntil((async () => {
+        const db = await database(env);
+        const cutoff = new Date(Date.now()-24*60*60*1000).toISOString();
+        // Up to five due checks/hour; each check is bounded to eight fetches.
+        const {results} = await db.prepare('SELECT * FROM codes WHERE enabled=1 AND (last_checked_at IS NULL OR last_checked_at < ?) ORDER BY last_checked_at ASC, slug LIMIT 5').bind(cutoff).all();
+        for (const record of results) await checkCode(db,record,probe);
+      })());
+    },
+  };
+}
+export default createApp();

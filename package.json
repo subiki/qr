@@ -1,0 +1,1 @@
+{"name":"subiki-qr","version":"1.0.0","private":true,"type":"module","scripts":{"test":"node --test","check":"node --check src/index.js && node --check src/admin.js","dev":"wrangler dev","deploy":"wrangler deploy"},"dependencies":{"jose":"^6.1.0","qrcode":"1.5.4"},"devDependencies":{"jsqr":"^1.4.0","wrangler":"^4.50.0"}}
