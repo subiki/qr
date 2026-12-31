@@ -6,17 +6,16 @@ A Cloudflare Worker for permanent, private-managed QR redirects at `https://qr.s
 
 - Cloudflare Worker: `qr`, connected to `subiki/qr`, production branch `main`, repository root `/`.
 - Build command: `npm run check && npm test` (optional). Deploy command: `npx wrangler deploy`.
-- Wrangler automatically provisions D1 for binding `DB` on the first successful production deploy; the Worker initializes its table if missing. **After that deployment**, copy its D1 database ID from the Cloudflare dashboard into `wrangler.jsonc` (`database_id` and `database_name`) and commit that configuration before a future deployment to keep the persistent database pinned. Do not create a new database for subsequent deployments. The migrations directory documents the initial schema; future changes should use migrations.
-- The custom domain is explicitly declared, and workers.dev / preview URLs are disabled. If your Worker build API token lacks permission to provision D1, adjust its authorized permissions or provision D1 in the dashboard and pin its existing ID in the config.
+- The production D1 database `qr-db` is already provisioned and pinned in `wrangler.jsonc`; keep this binding intact. The Worker initializes new schema objects if missing. Do not create a new database for future deployments.
+- The custom domain is declared, and workers.dev / preview URLs are disabled.
 
-## Private administration
+## Private administration: Google sign-in
 
-1. In Cloudflare Zero Trust → Access controls → Applications, create a self-hosted application for `qr.subikistudios.com/admin` and `qr.subikistudios.com/admin/*` (include both the exact path and wildcard) and permit **only** your authorized Google account(s). Do not protect the root `/`, as stickers must redirect without login.
-2. Under your Worker `qr` → Settings → Variables and Secrets, add runtime variables:
-   - `ACCESS_TEAM_DOMAIN`: your Zero Trust team domain, e.g. `your-team.cloudflareaccess.com`.
-   - `ACCESS_AUD`: application's Audience (AUD) tag (Access application Additional settings).
-   - `ACCESS_ADMIN_EMAILS`: comma-separated list of authorized account emails. All three are required. Do not put private identities in this public repository.
-3. Open `https://qr.subikistudios.com/admin`. Access handles sign-in; the app also validates the signed JWT (issuer, audience, lifetime, RS256 signature, allowed email) for every admin page/API/image. There are no public list/read/write APIs. Missing configuration fails closed.
+1. The Rackmap web OAuth client ID is set in `wrangler.jsonc`. In its Google Cloud Console settings, authorize `https://qr.subikistudios.com` as a JavaScript origin. The app uses Google Identity Services **Sign in with Google** (ID tokens only); no OAuth client secret, API access, refresh token, or redirect-based code exchange is needed. The previously registered callback URL is harmless but not needed for this popup flow.
+2. Under Worker `qr` → Settings → Variables and Secrets, create a runtime variable `ADMIN_EMAILS` containing a comma-separated allowlist of exact authorized account emails. Do not commit private identities in this public repository. `keep_vars` retains dashboard variables on deployment. Missing allowlist or client ID causes admin to fail closed.
+3. If the Google OAuth consent screen is in testing mode, make sure the authorized email is a permitted test user. Open `https://qr.subikistudios.com/admin` and choose **Sign in with Google**.
+4. Login validates Google's RS256 ID-token signature, issuer, audience, lifetime, verified email, exact admin allowlist and QR-specific single-use nonce. The authenticating browser receives an eight-hour, opaque HTTP-only Secure SameSite=Lax cookie; only its hash is stored in D1. Sign out revokes the session. Expired challenges/sessions are removed hourly. No Google access tokens or ID tokens are stored.
+5. Do not enable a separate Zero Trust Access application for the QR domain; the login UI and public links need no Cloudflare Access subscription.
 
 ## Usage
 
@@ -26,4 +25,4 @@ Scan count is the number of GET redirects, including direct link visits and repe
 
 ## Local development and verification
 
-`npm ci` then `npm test` and `npx wrangler deploy --dry-run`. Tests simulate D1 via SQLite and verify auth behavior, root privacy, permanent links, redirect updates, scan semantics, QR export, status checks, input validation and CSRF. Local admin intentionally requires actual authenticated Access assertions; tests inject the verifier without adding a production bypass.
+`npm ci` then `npm test` and `npx wrangler deploy --dry-run`. Tests simulate D1 via SQLite and verify auth behavior, root privacy, permanent links, redirect updates, scan semantics, QR export, status checks, input validation and CSRF. Local admin intentionally requires a valid Google-backed session; tests inject a verifier and use signed test JWTs without adding a production bypass.

@@ -1,8 +1,8 @@
 import QRCode from 'qrcode';
-import { authenticate } from './auth.js';
+import { authenticate, beginLogin, completeLogin, endSession, clearLogin, clearSession, pruneAuth } from './auth.js';
 import { database, getCode, checkCode } from './db.js';
 import { ORIGIN, parseAlias, slugFor, destinationFor, publicLink, probeDestination } from './health.js';
-import { ADMIN_HTML, ADMIN_CSS, ADMIN_JS, PUBLIC_HTML, PUBLIC_CSS } from './admin.js';
+import { ADMIN_HTML, ADMIN_CSS, ADMIN_JS, PUBLIC_HTML, PUBLIC_CSS, loginPage, LOGIN_JS } from './admin.js';
 
 const headers = {
   'Cache-Control': 'no-store', 'X-Content-Type-Options':'nosniff', 'X-Robots-Tag':'noindex, nofollow',
@@ -19,13 +19,14 @@ async function readBody(request) {
   if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) return null;
   try {
     const raw = await request.text();
-    if (raw.length > 8192) return null;
+    if (raw.length > 12288) return null;
     const value = JSON.parse(raw);
     return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
   } catch { return null; }
 }
 
-export function createApp({ auth=authenticate, probe=probeDestination }={}) {
+const loginHeaders = { 'Content-Security-Policy':"default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' https://accounts.google.com/gsi/style; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'", 'Cross-Origin-Opener-Policy':'same-origin-allow-popups', 'Referrer-Policy':'strict-origin-when-cross-origin' };
+export function createApp({ auth=authenticate, probe=probeDestination, verifyGoogle }={}) {
   return {
     async fetch(request, env, ctx) {
       const url = new URL(request.url);
@@ -33,10 +34,35 @@ export function createApp({ auth=authenticate, probe=probeDestination }={}) {
       const method = request.method;
       try {
         if (path === '/admin' || path.startsWith('/admin/')) {
-          const identity = await auth(request, env);
-          if (identity.status) return error(identity.error, identity.status);
           if (!['GET','HEAD'].includes(method) && request.headers.get('Origin') !== url.origin) return error('Request origin not allowed.',403);
-          if (method === 'GET' && ['/admin','/admin/','/admin/create'].includes(path)) return response(ADMIN_HTML,200,'text/html; charset=utf-8');
+          if (method === 'GET' && path === '/admin/login.js') return response(LOGIN_JS,200,'text/javascript; charset=utf-8');
+          if (method === 'POST' && path === '/admin/callback') {
+            const input=await readBody(request);
+            if (!input) return error('Expected a Google sign-in credential.',400);
+            const result=await completeLogin(request,env,input.credential,verifyGoogle);
+            if (result.status) return error(result.error,result.status);
+            const res=json({ok:true});
+            res.headers.append('Set-Cookie',result.cookie);
+            res.headers.append('Set-Cookie',clearLogin());
+            return res;
+          }
+          if (method === 'POST' && path === '/admin/logout') {
+            await endSession(request,env);
+            const res=response(null,303,'text/plain; charset=utf-8',{Location:'/admin'});
+            res.headers.append('Set-Cookie',clearSession());
+            res.headers.append('Set-Cookie',clearLogin());
+            return res;
+          }
+          const identity = await auth(request, env);
+          if (identity.status) {
+            if (identity.status === 401 && method === 'GET' && ['/admin','/admin/','/admin/create','/admin/login'].includes(path)) {
+              const login=await beginLogin(env);
+              if (login.status) return error(login.error,login.status);
+              return response(loginPage(login.clientId,login.nonce),200,'text/html; charset=utf-8',{...loginHeaders,'Set-Cookie':login.cookie});
+            }
+            return error(identity.error,identity.status);
+          }
+          if (method === 'GET' && ['/admin','/admin/','/admin/create','/admin/login'].includes(path)) return response(ADMIN_HTML,200,'text/html; charset=utf-8');
           if (method === 'GET' && path === '/admin/style.css') return response(ADMIN_CSS,200,'text/css; charset=utf-8');
           if (method === 'GET' && path === '/admin/app.js') return response(ADMIN_JS,200,'text/javascript; charset=utf-8');
           if (method === 'GET' && path === '/admin/api/me') return json({email:identity.email});
@@ -111,6 +137,7 @@ export function createApp({ auth=authenticate, probe=probeDestination }={}) {
     async scheduled(_event, env, ctx) {
       ctx.waitUntil((async () => {
         const db = await database(env);
+        await pruneAuth(db);
         const cutoff = new Date(Date.now()-24*60*60*1000).toISOString();
         // Up to five due checks/hour; each check is bounded to eight fetches.
         const {results} = await db.prepare('SELECT * FROM codes WHERE enabled=1 AND (last_checked_at IS NULL OR last_checked_at < ?) ORDER BY last_checked_at ASC, slug LIMIT 5').bind(cutoff).all();
