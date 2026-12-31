@@ -8,6 +8,7 @@
   "preview_urls": false,
   "routes": [{ "pattern": "qr.subikistudios.com", "custom_domain": true }],
   "keep_vars": true,
+  "vars": { "GOOGLE_CLIENT_ID": "999287862597-7o5gda2rjbnugu6ovmmeurv0fes0jj7m.apps.googleusercontent.com" },
   "d1_databases": [{ "binding": "DB", "database_name": "qr-db", "database_id": "cf7b774f-1ab8-4558-ad0c-d4daa0c2bf1b" }],
   "triggers": { "crons": ["0 * * * *"] }
 }
