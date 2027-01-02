@@ -14,6 +14,7 @@ export async function database(env) {
       await env.DB.prepare('CREATE INDEX IF NOT EXISTS admin_login_challenges_expiry ON admin_login_challenges(expires_at)').run();
       await env.DB.prepare('CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL)').run();
       await env.DB.prepare('CREATE INDEX IF NOT EXISTS admin_sessions_expiry ON admin_sessions(expires_at)').run();
+      await env.DB.prepare('CREATE TABLE IF NOT EXISTS organizer_tv_links (display TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE REFERENCES codes(slug))').run();
       await env.DB.prepare('CREATE TABLE IF NOT EXISTS qr_designs (slug TEXT PRIMARY KEY REFERENCES codes(slug), design_json TEXT NOT NULL, updated_at TEXT NOT NULL)').run();
     })();
     initialized.set(env.DB, pending);

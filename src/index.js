@@ -139,6 +139,7 @@ export function createApp({ auth=authenticate, probe=probeDestination, verifyGoo
             if (!destination || ('enabled' in input && typeof input.enabled !== 'boolean')) return error('Invalid destination or status.',400);
             const enabled = 'enabled' in input ? Number(input.enabled) : record.enabled;
             const changed = destination !== record.destination;
+            if (changed && await db.prepare('SELECT slug FROM organizer_tv_links WHERE slug=?').bind(slug).first()) return error('This TV link is managed by its organizer; reset it there instead.',409);
             const now = new Date().toISOString();
             const update = await db.prepare('UPDATE codes SET destination=?, enabled=?, updated_at=?, last_checked_at=?, health_status=?, http_status=?, health_detail=? WHERE slug=? AND updated_at=?')
               .bind(destination,enabled,now,changed?null:record.last_checked_at,changed?null:record.health_status,changed?null:record.http_status,changed?null:record.health_detail,slug,record.updated_at).run();
