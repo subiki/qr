@@ -6,11 +6,12 @@ import jsQRImport from 'jsqr';
 import { authenticate, loginConfig, beginLogin, completeLogin, endSession } from '../src/auth.js';
 import { generateKeyPair, SignJWT, jwtVerify } from 'jose';
 import { createApp } from '../src/index.js';
+import { ensureTvLink } from '../src/tv-links.js';
 import { destinationFor, parseAlias, probeDestination, ORIGIN } from '../src/health.js';
 const jsQR = typeof jsQRImport === 'function' ? jsQRImport : jsQRImport.default;
 function dbFixture() {
   const sqlite = new DatabaseSync(':memory:');
-  return { prepare(sql){ const query = sqlite.prepare(sql); const bound=args=>({async first(){return query.get(...args)||null;},async all(){return {results:query.all(...args)};},async run(){return {meta:{changes:query.run(...args).changes}};}});return {...bound([]),bind(...args){return bound(args);}};} };
+  return { prepare(sql){ const query = sqlite.prepare(sql); const bound=args=>({async first(){return query.get(...args)||null;},async all(){return {results:query.all(...args)};},async run(){return {meta:{changes:query.run(...args).changes}};},execute(){return query.run(...args)}});return {...bound([]),bind(...args){return bound(args);}};},async batch(statements){sqlite.exec('BEGIN');try{const results=statements.map(s=>s.execute());sqlite.exec('COMMIT');return results}catch(e){sqlite.exec('ROLLBACK');throw e}} };
 }
 function fixture() {
   const env={DB:dbFixture(),GOOGLE_CLIENT_ID:'1234-test-client.apps.googleusercontent.com',ADMIN_EMAILS:'owner@example.com'}; const pending=[];
@@ -34,3 +35,22 @@ test('operational check status, cron, and stale destination reset',async()=>{con
 test('health probe follows bounded safe redirects and handles restricted destinations',async()=>{let calls=0;const good=await probeDestination('https://example.com',async()=>{calls++;return calls===1?new Response(null,{status:302,headers:{location:'https://example.org/'}}):new Response(null,{status:200});});assert.equal(good.health_status,'live');const privateRedirect=await probeDestination('https://example.com',async()=>new Response(null,{status:302,headers:{location:'http://127.0.0.1'}}));assert.equal(privateRedirect.health_status,'error');assert.equal((await probeDestination('https://example.com',async()=>new Response(null,{status:403}))).health_status,'restricted');});
 test('actual callback route issues a private session and logout revokes it',async()=>{const env={...correctEnv,DB:dbFixture()};const ctx={waitUntil(){}};let nonce;const app=createApp({verifyGoogle:async()=>({payload:{nonce,sub:'google-test',email:'owner@example.com',email_verified:true}})});const invoke=(path,init={})=>app.fetch(new Request(ORIGIN+path,init),env,ctx);const login=await invoke('/admin');assert.equal(login.status,200);nonce=(await login.text()).match(/data-nonce="([A-Za-z0-9_-]{43})"/)[1];assert.match(login.headers.get('content-security-policy'),/accounts\.google\.com\/gsi\/client/);const callback=await invoke('/admin/callback',{method:'POST',headers:{Origin:ORIGIN,Cookie:cookiePair(login.headers.get('set-cookie')),'Content-Type':'application/json'},body:JSON.stringify({credential:'test-id-token'})});assert.equal(callback.status,200);const session=cookiePair(callback.headers.getSetCookie().find(c=>c.startsWith('__Host-qr_session=')));assert.ok(session.includes('__Host-qr_session='));assert.equal((await invoke('/admin/api/me',{headers:{Cookie:session}})).status,200);assert.match(await (await invoke('/admin',{headers:{Cookie:session}})).text(),/Create a code/);const logout=await invoke('/admin/logout',{method:'POST',headers:{Origin:ORIGIN,Cookie:session}});assert.equal(logout.status,303);assert.equal((await invoke('/admin/api/me',{headers:{Cookie:session}})).status,401);});
 test('design endpoints are private; save, reload and download preserve the existing QR link and fallback',async()=>{const f=fixture();await f.create('dogs');const path='/admin/api/codes/dogs/design';assert.equal((await f.req(path)).status,401);assert.equal((await f.req(path+'.svg')).status,401);assert.equal((await f.req('/admin/decoder.js')).status,401);const design=await (await f.req(path,{admin:true})).json();assert.equal(design.design.shape,'square');const data={...design.design,shape:'dot',template:'circle',title:'SCAN DOGS',accent:'#245f51'};const preview=await f.req(path+'-preview',{method:'POST',admin:true,data});assert.equal(preview.status,200);const rendered=await preview.json();assert.equal(rendered.url,ORIGIN+'/?dogs');assert.equal(rendered.ecc,'Q');assert.equal((await f.req(path,{method:'PUT',admin:true,data})).status,200);assert.equal((await (await f.req(path,{admin:true})).json()).design.title,'SCAN DOGS');const svg=await f.req(path+'.svg?download',{admin:true});assert.match(svg.headers.get('content-disposition'),/dogs-design\.svg/);assert.equal(await svg.text(),rendered.svg);assert.equal((await f.req(path+'-preview',{method:'POST',admin:true,data:{...data,foreground:'#ffffff'}})).status,400);assert.equal((await f.req('/?dogs')).headers.get('location'),'https://example.com/one');assert.equal((await f.req('/admin/api/codes/dogs/qr.png',{admin:true})).status,200);assert.match(await (await f.req('/admin/design?code=dogs',{admin:true})).text(),/Design your sticker/);});
+
+test('managed TV alias is a normal public redirect but cannot be repointed by admin',async()=>{
+ const f=fixture(),display='a'.repeat(43),link=await ensureTvLink(f.env,display,()=> 'tv123456');
+ const dest='https://organize.subikistudios.com/screen/'+display;
+ const r=await f.req('/?tv123456');assert.equal(r.status,302);assert.equal(r.headers.get('location'),dest);
+ await Promise.all(f.pending);
+ assert.equal((await f.req('/?tv123456',{method:'HEAD'})).status,302);
+ assert.equal((await f.req('/api/tv-links',{method:'POST',data:{display}})).status,404);
+ const patch=(data)=>f.req('/admin/api/codes/tv123456',{method:'PATCH',admin:true,data});
+ assert.equal((await patch({destination:'https://example.com'})).status,409);
+ assert.equal((await f.req('/?tv123456')).headers.get('location'),dest);
+ assert.equal((await patch({enabled:false})).status,200);
+ assert.equal((await f.req('/?tv123456')).status,404);
+ assert.equal((await ensureTvLink(f.env,display)).enabled,false);
+ assert.equal((await patch({enabled:true})).status,200);
+ assert.equal((await f.req('/?tv123456')).headers.get('location'),dest);
+ const list=await (await f.req('/admin/api/codes',{admin:true})).json();
+ assert.equal(list[0].qr_url,link.url);
+});
